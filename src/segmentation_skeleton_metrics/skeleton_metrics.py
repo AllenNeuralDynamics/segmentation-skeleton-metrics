@@ -93,20 +93,7 @@ class SplitEdgePercentMetric(SkeletonMetric):
     A skeleton metric subclass that computes the percentage of split edges.
     """
 
-    def __init__(self, verbose=True):
-        """
-        Instantiates a SplitEdgePercentMetric object.
-
-        Parameters
-        ----------
-        verbose : bool, optional
-            Indication of whether to display a progress bar. Default is True.
-        """
-        # Call parent class
-        super().__init__(verbose=verbose)
-
-        # Instance attributes
-        self.name = "% Split Edges"
+    name = "% Split Edges"
 
     def __call__(self, gt_graphs):
         """
@@ -158,20 +145,7 @@ class OmitEdgePercentMetric(SkeletonMetric):
     A skeleton metric subclass that computes the percentage of omit edges.
     """
 
-    def __init__(self, verbose=True):
-        """
-        Instantiates an OmitEdgePercentMetric object.
-
-        Parameters
-        ----------
-        verbose : bool, optional
-            Indication of whether to display a progress bar. Default is True.
-        """
-        # Call parent class
-        super().__init__(verbose=verbose)
-
-        # Instance attributes
-        self.name = "% Omit Edges"
+    name = "% Omit Edges"
 
     def __call__(self, gt_graphs):
         """
@@ -223,20 +197,7 @@ class MergedEdgePercentMetric(SkeletonMetric):
     are associated with a merge mistake.
     """
 
-    def __init__(self, verbose=True):
-        """
-        Instantiates a MergedEdgePercentMetric object.
-
-        Parameters
-        ----------
-        verbose : bool, optional
-            Indication of whether to display a progress bar. Default is True.
-        """
-        # Call parent class
-        super().__init__(verbose=verbose)
-
-        # Instance attributes
-        self.name = "% Merged Edges"
+    name = "% Merged Edges"
 
     def __call__(self, gt_graphs):
         """
@@ -300,20 +261,7 @@ class SplitCountMetric(SkeletonMetric):
     A skeleton metric subclass that counts the number of splits.
     """
 
-    def __init__(self, verbose=True):
-        """
-        Instantiates a SplitCountMetric object.
-
-        Parameters
-        ----------
-        verbose : bool, optional
-            Indication of whether to display a progress bar. Default is True.
-        """
-        # Call parent class
-        super().__init__(verbose=verbose)
-
-        # Instance attributes
-        self.name = "# Splits"
+    name = "# Splits"
 
     def __call__(self, gt_graphs):
         """
@@ -348,6 +296,8 @@ class OmitLengthsMetric(SkeletonMetric):
       original skeleton, reflecting cable omitted at neuron endpoints.
     """
 
+    name = "Omit Lengths"
+
     def __init__(self, verbose=True):
         """
         Instantiates an OmitLengthsMetric object.
@@ -361,7 +311,6 @@ class OmitLengthsMetric(SkeletonMetric):
         super().__init__(verbose=verbose)
 
         # Instance attributes
-        self.name = "Omit Lengths"
         self.split_lengths = []
         self.truncation_lengths = []
         self.records = []
@@ -523,6 +472,7 @@ class MergeCountMetric(SkeletonMetric):
     A skeleton metric subclass that counts inter-neuron merge errors.
     """
 
+    name = "# Merges"
     far_dist_threshold = 50       # μm beyond which a node is far from GT
     near_dist_threshold = 5       # μm within which a node overlaps GT
     min_intersection_length = 50  # μm longest path for sustained GT overlap
@@ -565,7 +515,6 @@ class MergeCountMetric(SkeletonMetric):
 
         self.fragments_with_merge = set()
         self.merge_sites = list()
-        self.name = "# Merges"
 
     # --- Core Routines ---
     def __call__(self, gt_graphs, fragment_graphs):
@@ -937,20 +886,7 @@ class ERLMetric(SkeletonMetric):
     A skeleton metric subclass that computes the expected run length (ERL).
     """
 
-    def __init__(self, verbose):
-        """
-        Instantiates an ERL object.
-
-        Parameters
-        ----------
-        verbose : bool, optional
-            Indication of whether to display a progress bar. Default is True.
-        """
-        # Call parent class
-        super().__init__(verbose=verbose)
-
-        # Instance attributes
-        self.name = "ERL"
+    name = "ERL"
 
     def __call__(self, gt_graphs):
         """
@@ -1007,20 +943,7 @@ class SplitRateMetric(SkeletonMetric):
     A skeleton metric subclass that computes split rate as µm / num_splits.
     """
 
-    def __init__(self, verbose=True):
-        """
-        Instantiates a SplitRateMetric object.
-
-        Parameters
-        ----------
-        verbose : bool, optional
-            Indication of whether to display a progress bar. Default is True.
-        """
-        # Call parent class
-        super().__init__(verbose=verbose)
-
-        # Instance attributes
-        self.name = "Split Rate"
+    name = "Split Rate"
 
     def __call__(self, gt_graphs, results):
         """
@@ -1054,20 +977,7 @@ class MergeRateMetric(SkeletonMetric):
     A skeleton metric subclass that computes merge rate as µm / num_merges.
     """
 
-    def __init__(self, verbose=True):
-        """
-        Instantiates a MergeRateMetric object.
-
-        Parameters
-        ----------
-        verbose : bool, optional
-            Indication of whether to display a progress bar. Default is True.
-        """
-        # Call parent class
-        super().__init__(verbose=verbose)
-
-        # Instance attributes
-        self.name = "Merge Rate"
+    name = "Merge Rate"
 
     def __call__(self, gt_graphs, results):
         """
@@ -1101,20 +1011,7 @@ class EdgeAccuracyMetric(SkeletonMetric):
     A skeleton metric subclass that computes edge accuracy.
     """
 
-    def __init__(self, verbose=True):
-        """
-        Instantiates an EdgeAccuracyMetric object.
-
-        Parameters
-        ----------
-        verbose : bool, optional
-            Indication of whether to display a progress bar. Default is True.
-        """
-        # Call parent class
-        super().__init__(verbose=verbose)
-
-        # Instance attributes
-        self.name = "Edge Accuracy"
+    name = "Edge Accuracy"
 
     def __call__(self, gt_graphs, results):
         """
@@ -1150,20 +1047,7 @@ class NormalizedERLMetric(SkeletonMetric):
     length (ERL).
     """
 
-    def __init__(self, verbose=True):
-        """
-        Instantiates a NormalizedERLMetric object.
-
-        Parameters
-        ----------
-        verbose : bool, optional
-            Indication of whether to display a progress bar. Default is True.
-        """
-        # Call parent class
-        super().__init__(verbose=verbose)
-
-        # Instance attributes
-        self.name = "Normalized ERL"
+    name = "Normalized ERL"
 
     def __call__(self, gt_graphs, results):
         """
