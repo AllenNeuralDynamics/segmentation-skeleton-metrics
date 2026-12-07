@@ -214,6 +214,58 @@ class SkeletonGraph(nx.Graph):
                     length += self.physical_dist(i, j)
         return length
 
+    def _farthest_node(self, start, nodes):
+        """
+        Finds the node in "nodes" at maximum path distance from "start"
+        within the subgraph induced by "nodes".
+
+        Parameters
+        ----------
+        start : int
+            Starting node ID in "nodes".
+        nodes : Set[int]
+            Node IDs that induce the subgraph.
+
+        Returns
+        -------
+        Tuple[int, float]
+            Farthest node ID and its physical path distance from "start".
+        """
+        best_node, best_dist = start, 0.0
+        visited = {start}
+        queue = deque([(start, 0.0)])
+        while queue:
+            i, dist = queue.popleft()
+            if dist > best_dist:
+                best_node, best_dist = i, dist
+            for j in self.neighbors(i):
+                if j in nodes and j not in visited:
+                    visited.add(j)
+                    queue.append((j, dist + self.physical_dist(i, j)))
+        return best_node, best_dist
+
+    def longest_path_length(self, nodes):
+        """
+        Computes the physical length of the longest path in the connected
+        subgraph induced by "nodes" (tree diameter via two-pass BFS).
+
+        Parameters
+        ----------
+        nodes : Set[int]
+            Node IDs forming a connected subgraph.
+
+        Returns
+        -------
+        float
+            Length of the longest path in microns.
+        """
+        if len(nodes) < 2:
+            return 0.0
+        start = next(iter(nodes))
+        endpoint, _ = self._farthest_node(start, nodes)
+        _, diameter = self._farthest_node(endpoint, nodes)
+        return diameter
+
     def connected_components(self, nodes):
         """
         Finds the connected components of the subgraph induced on "nodes".
@@ -413,6 +465,8 @@ class LabeledGraph(SkeletonGraph):
         # Instance attributes
         self.labels_with_merge = set()
         self.labeled_run_length = 0
+        self.node_depth = None
+        self.node_parent = None
 
     def init_node_labels(self):
         """
@@ -451,6 +505,52 @@ class LabeledGraph(SkeletonGraph):
             Node IDs that have the specified label.
         """
         return np.where(self.node_label == label)[0]
+
+    def set_rooted_tree(self):
+        """
+        Roots each connected component of the graph and stores the parent
+        and depth of every node, which are used to measure path lengths.
+        """
+        self.node_parent = np.full(len(self.node_voxel), -1, dtype=int)
+        self.node_depth = np.zeros(len(self.node_voxel), dtype=int)
+        for i, j in nx.dfs_edges(self):
+            self.node_parent[j] = i
+            self.node_depth[j] = self.node_depth[i] + 1
+
+    def path_length(self, i, j, max_length=np.inf):
+        """
+        Computes the physical length of the path between two nodes.
+
+        Parameters
+        ----------
+        i : int
+            Node ID.
+        j : int
+            Node ID.
+        max_length : float, optional
+            Length at which the search is abandoned. Default is np.inf.
+
+        Returns
+        -------
+        length : float
+            Physical path length between the given nodes, or np.inf if the
+            nodes are disconnected or the path is longer than "max_length".
+        """
+        length = 0
+        while i != j:
+            # Step from the deeper node towards the root
+            if self.node_depth[i] < self.node_depth[j]:
+                i, j = j, i
+            parent = self.node_parent[i]
+            if parent == -1:
+                return np.inf
+
+            # Update path length
+            length += self.physical_dist(i, parent)
+            if length > max_length:
+                return np.inf
+            i = parent
+        return length
 
     def relabel_nodes(self, label_handler):
         """

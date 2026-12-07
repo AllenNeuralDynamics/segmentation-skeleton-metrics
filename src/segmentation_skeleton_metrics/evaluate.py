@@ -25,6 +25,7 @@ from segmentation_skeleton_metrics.skeleton_metrics import (
     SplitEdgePercentMetric,
     SplitCountMetric,
     OmitLengthsMetric,
+    SelfMergeCountMetric,
     SplitRateMetric,
     EdgeAccuracyMetric,
     ERLMetric,
@@ -138,6 +139,7 @@ class Evaluator:
         Core evaluation metrics mapping metric names to metric objects:
         - "# Splits": SplitCountMetric
         - "# Merges": MergeCountMetric
+        - "# Self Merges": SelfMergeCountMetric
         - "% Split Edges": SplitEdgePercentMetric
         - "% Omit Edges": OmitEdgePercentMetric
         - "% Merged Edges": MergedEdgePercentMetric
@@ -173,6 +175,7 @@ class Evaluator:
         self.metrics = {
             "OmitLengths": OmitLengthsMetric(verbose=verbose),
             "# Merges": MergeCountMetric(verbose=verbose),
+            "# Self Merges": SelfMergeCountMetric(verbose=verbose),
             "% Split Edges": SplitEdgePercentMetric(verbose=verbose),
             "% Omit Edges": OmitEdgePercentMetric(verbose=verbose),
             "% Merged Edges": MergedEdgePercentMetric(verbose=verbose),
@@ -199,17 +202,18 @@ class Evaluator:
             Graphs to be evaluated.
         fragment_graphs : Dict[str, FragmentsGraph], optional
             Graphs built from skeletons obtained from a segmentation. This
-            parameter is required to compute the metric "# Merges". Default
-            is None.
+            parameter is required to compute the metrics "# Merges" and
+            "# Self Merges". Default is None.
         """
         # Printout step
         if self.verbose:
             print("\n(3) Compute Metrics")
 
         # Core metrics
+        merge_metrics = {"# Merges", "# Self Merges"}
         results = self.init_results(gt_graphs)
         for name, metric in self.metrics.items():
-            if name == "# Merges" and fragment_graphs:
+            if name in merge_metrics and fragment_graphs:
                 results[name] = metric(gt_graphs, fragment_graphs)
             elif name == "OmitLengths":
                 omit_df = metric(gt_graphs)
@@ -220,7 +224,7 @@ class Evaluator:
                 )
                 pd.DataFrame(metric.records).to_csv(omit_path, index=False)
                 metric.plot_distributions(self.output_dir)
-            elif name != "# Merges":
+            elif name not in merge_metrics:
                 results.update(metric(gt_graphs))
 
         # Derived metrics
@@ -294,7 +298,7 @@ class Evaluator:
         # Total results
         omit_metric = self.metrics["OmitLengths"]
         util.update_txt(path, "\nAggregate Results...", self.verbose)
-        for col in ["# Splits", "# Merges", "# Truncations"]:
+        for col in ["# Splits", "# Merges", "# Self Merges", "# Truncations"]:
             if col in results.columns:
                 util.update_txt(path, f"  {col}: {int(results[col].sum())}", self.verbose)
 
@@ -392,6 +396,12 @@ class Evaluator:
             filename = f"{self.prefix}merge_sites.csv"
             path = os.path.join(self.output_dir, filename)
             self.metrics["# Merges"].merge_sites.to_csv(path, index=True)
+
+        self_merge_sites = self.metrics["# Self Merges"].merge_sites
+        if len(self_merge_sites) > 0:
+            filename = f"{self.prefix}self_merge_sites.csv"
+            path = os.path.join(self.output_dir, filename)
+            self_merge_sites.to_csv(path, index=True)
 
     def save_merge_sites(self, zf):
         """
