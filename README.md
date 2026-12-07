@@ -53,6 +53,7 @@ Lastly, we compute the following skeleton-based metrics:
 
 - *\# Splits*: Number of connected components (minus 1) in a graph after removing omit and split edges.
 - *\# Merges*: Number of merge mistakes.
+- *\# Self Merges*: Number of self merges, where a segment connects two parts of the same neuron that are far apart along the ground truth graph.
 - *\% Split Edges*: Percentage of split edges.
 - *\% Omit Edges*: Percentage of omit edges.
 - *\% Merged Edges*: Percentage of merged edges.

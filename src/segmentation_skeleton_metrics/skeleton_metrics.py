@@ -537,6 +537,9 @@ class MergeCountMetric(SkeletonMetric):
     # Distance (μm) within which two sites on one fragment are the same site
     repeat_site_dist = 40
 
+    # Prefix of the names assigned to detected sites
+    site_prefix = "merge"
+
     def __init__(self, verbose=True):
         """
         Instantiates a MergeCountMetric object.
@@ -747,7 +750,7 @@ class MergeCountMetric(SkeletonMetric):
         """
         row_names = list()
         for i, _ in enumerate(self.merge_sites.index, 1):
-            row_names.append(f"merge-{i}.swc")
+            row_names.append(f"{self.site_prefix}-{i}.swc")
         self.merge_sites.index = row_names
         self.merge_sites.index.name = "Merge_ID"
 
@@ -786,6 +789,212 @@ class MergeCountMetric(SkeletonMetric):
         # Remove repeat sites
         self.merge_sites = pd.DataFrame(self.merge_sites).drop(rm_idxs)
         self.add_merge_site_names()
+
+
+class SelfMergeCountMetric(MergeCountMetric):
+    """
+    A skeleton metric subclass that counts the number of self merges, which
+    are fragments that connect two parts of the same ground truth graph that
+    are far apart along that graph.
+
+    Walking along a fragment, the closest ground truth node normally advances
+    along the ground truth at the same rate. At a self merge it jumps: the
+    fragment reaches within a few microns a ground truth location that the
+    ground truth itself only reaches after a long detour.
+    """
+
+    # Ground truth cable (μm) a fragment path must skip to be a jump
+    min_shortcut_length = 100
+
+    # Cable length (μm) a fragment must follow each side of a jump
+    min_intersection_length = 30
+
+    site_prefix = "self-merge"
+
+    def __init__(self, verbose=True):
+        """
+        Instantiates a SelfMergeCountMetric object.
+
+        Parameters
+        ----------
+        verbose : bool, optional
+            Indication of whether to display a progress bar. Default is True.
+        """
+        # Call parent class
+        super().__init__(verbose=verbose)
+
+        # Instance attributes
+        self.name = "# Self Merges"
+
+    # --- Core Routines ---
+    def search_for_merges(self, gt_graph, fragment_graph):
+        """
+        Searches for self merges in a fragment graph by comparing it to a
+        ground truth graph.
+
+        Parameters
+        ----------
+        gt_graph : LabeledGraph
+            Graph to be evaluated.
+        fragment_graph : FragmentGraph
+            Graph corresponding to a segment in the predicted segmentation.
+        """
+        # Root ground truth so that path lengths can be measured
+        if gt_graph.node_parent is None:
+            gt_graph.set_rooted_tree()
+
+        # Project fragment nodes onto the labeled ground truth
+        labeled_nodes = gt_graph.nodes_with_label(fragment_graph.label)
+        if len(labeled_nodes) == 0:
+            return
+
+        labeled_kdtree = KDTree(gt_graph.node_xyz_arr(labeled_nodes))
+        dists, idxs = labeled_kdtree.query(fragment_graph.node_xyz_arr())
+        gt_nodes = {
+            i: labeled_nodes[idxs[i]]
+            for i in fragment_graph.nodes
+            if dists[i] <= self.near_dist_threshold
+        }
+
+        # Drop runs that only brush past another strand, then search again
+        jumps = self.find_jumps(gt_graph, fragment_graph, gt_nodes)
+        while len(jumps) > 0:
+            short_nodes = self.find_short_runs(fragment_graph, gt_nodes, jumps)
+            if len(short_nodes) == 0:
+                break
+            for i in short_nodes:
+                del gt_nodes[i]
+            jumps = self.find_jumps(gt_graph, fragment_graph, gt_nodes)
+
+        # Each remaining jump marks a self merge site
+        for fragment_node, (_, gt_path_length) in jumps.items():
+            self.record_self_merge_site(
+                gt_graph, fragment_graph, fragment_node, gt_path_length
+            )
+
+    def find_jumps(self, gt_graph, fragment_graph, gt_nodes):
+        """
+        Finds fragment nodes where the projection onto the ground truth jumps
+        to a distant part of the ground truth graph. Each node on the ground
+        truth is compared with its anchor, which is the last node on the
+        ground truth on the way back to the root of the search. The node is a
+        jump if the ground truth path between them is longer than the fragment
+        path by more than "min_shortcut_length".
+
+        Parameters
+        ----------
+        gt_graph : LabeledGraph
+            Graph to be evaluated.
+        fragment_graph : FragmentGraph
+            Graph corresponding to a segment in the predicted segmentation.
+        gt_nodes : Dict[int, int]
+            Closest ground truth node for each fragment node that is on the
+            ground truth.
+
+        Returns
+        -------
+        jumps : Dict[int, Tuple[int, float]]
+            Dictionary that maps each jump node to its parent in the search
+            and the length of the ground truth path that the fragment skips.
+        """
+        jumps = dict()
+        for component in nx.connected_components(fragment_graph):
+            # Search fragment from a node on the ground truth
+            root = next((i for i in component if i in gt_nodes), None)
+            if root is None:
+                continue
+
+            anchors = dict()
+            for i, j in nx.dfs_edges(fragment_graph, source=root):
+                # Find anchor of node j
+                anchor, length = (i, 0) if i in gt_nodes else anchors[i]
+                length += fragment_graph.physical_dist(i, j)
+                anchors[j] = (anchor, length)
+
+                # Check whether ground truth takes a detour between them
+                if j in gt_nodes:
+                    max_length = length + self.min_shortcut_length
+                    gt_i, gt_j = gt_nodes[anchor], gt_nodes[j]
+                    if gt_graph.path_length(gt_i, gt_j, max_length) == np.inf:
+                        jumps[j] = (i, gt_graph.path_length(gt_i, gt_j))
+        return jumps
+
+    def find_short_runs(self, fragment_graph, gt_nodes, jumps):
+        """
+        Finds nodes on the ground truth that belong to a run which is too
+        short to be an intersection, where a run is a piece of the fragment
+        that is left after cutting it at every jump.
+
+        Parameters
+        ----------
+        fragment_graph : FragmentGraph
+            Graph corresponding to a segment in the predicted segmentation.
+        gt_nodes : Dict[int, int]
+            Closest ground truth node for each fragment node that is on the
+            ground truth.
+        jumps : Dict[int, Tuple[int, float]]
+            Dictionary that maps each jump node to its parent in the search
+            and the length of the ground truth path that the fragment skips.
+
+        Returns
+        -------
+        short_nodes : Set[int]
+            Nodes on the ground truth that belong to a short run.
+        """
+        # Assign nodes to runs and measure the cable on the ground truth
+        cuts = {frozenset((i, j)) for j, (i, _) in jumps.items()}
+        runs = {i: i for i in fragment_graph.nodes}
+        lengths = defaultdict(float)
+        for i, j in nx.dfs_edges(fragment_graph):
+            runs[j] = j if frozenset((i, j)) in cuts else runs[i]
+            if i in gt_nodes and j in gt_nodes and runs[i] == runs[j]:
+                lengths[runs[j]] += fragment_graph.physical_dist(i, j)
+
+        # Find nodes in short runs
+        min_length = self.min_intersection_length
+        return {i for i in gt_nodes if lengths[runs[i]] < min_length}
+
+    def record_self_merge_site(
+        self, gt_graph, fragment_graph, fragment_node, gt_path_length
+    ):
+        """
+        Saves a self merge site to an internal data structure, after moving
+        it to a nearby branching point when one exists.
+
+        Parameters
+        ----------
+        gt_graph : LabeledGraph
+            Graph to be evaluated.
+        fragment_graph : FragmentGraph
+            Graph corresponding to a segment in the predicted segmentation.
+        fragment_node : int
+            Node ID in the fragment graph corresponding to the candidate site.
+        gt_path_length : float
+            Length of the ground truth path between the two parts of the
+            ground truth graph that the fragment connects.
+        """
+        # Move site to nearby branching point if possible
+        fragment_node = gutil.search_branching_node(
+            fragment_graph, gt_graph.kdtree, fragment_node
+        )
+
+        # Record site as merge mistake
+        voxel = fragment_graph.node_voxel[fragment_node]
+        xyz = fragment_graph.node_xyz(fragment_node)
+
+        gt_graph.labels_with_merge.add(fragment_graph.label)
+        self.fragments_with_merge.add(fragment_graph.name)
+        self.merge_sites.append(
+            {
+                "Fragment_Name": fragment_graph.name,
+                "Segment_ID": fragment_graph.segment_id,
+                "GroundTruth_ID": gt_graph.name,
+                "Label": fragment_graph.label,
+                "Voxel": tuple(map(int, voxel)),
+                "World": tuple([float(round(t, 2)) for t in xyz]),
+                "GT Path Length (μm)": round(float(gt_path_length), 2),
+            }
+        )
 
 
 class ERLMetric(SkeletonMetric):
