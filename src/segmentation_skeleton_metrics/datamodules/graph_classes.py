@@ -214,6 +214,58 @@ class SkeletonGraph(nx.Graph):
                     length += self.physical_dist(i, j)
         return length
 
+    def _farthest_node(self, start, nodes):
+        """
+        Finds the node in "nodes" at maximum path distance from "start"
+        within the subgraph induced by "nodes".
+
+        Parameters
+        ----------
+        start : int
+            Starting node ID in "nodes".
+        nodes : Set[int]
+            Node IDs that induce the subgraph.
+
+        Returns
+        -------
+        Tuple[int, float]
+            Farthest node ID and its physical path distance from "start".
+        """
+        best_node, best_dist = start, 0.0
+        visited = {start}
+        queue = deque([(start, 0.0)])
+        while queue:
+            i, dist = queue.popleft()
+            if dist > best_dist:
+                best_node, best_dist = i, dist
+            for j in self.neighbors(i):
+                if j in nodes and j not in visited:
+                    visited.add(j)
+                    queue.append((j, dist + self.physical_dist(i, j)))
+        return best_node, best_dist
+
+    def longest_path_length(self, nodes):
+        """
+        Computes the physical length of the longest path in the connected
+        subgraph induced by "nodes" (tree diameter via two-pass BFS).
+
+        Parameters
+        ----------
+        nodes : Set[int]
+            Node IDs forming a connected subgraph.
+
+        Returns
+        -------
+        float
+            Length of the longest path in microns.
+        """
+        if len(nodes) < 2:
+            return 0.0
+        start = next(iter(nodes))
+        endpoint, _ = self._farthest_node(start, nodes)
+        _, diameter = self._farthest_node(endpoint, nodes)
+        return diameter
+
     def connected_components(self, nodes):
         """
         Finds the connected components of the subgraph induced on "nodes".
