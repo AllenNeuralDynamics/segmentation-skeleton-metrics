@@ -14,6 +14,7 @@ from collections import defaultdict
 from scipy.spatial import KDTree
 from tqdm import tqdm
 
+import heapq
 import networkx as nx
 import numpy as np
 import os
@@ -519,37 +520,49 @@ class OmitLengthsMetric(SkeletonMetric):
 
 class MergeCountMetric(SkeletonMetric):
     """
-    A skeleton metric subclass that counts the number merges.
+    A skeleton metric subclass that counts inter-neuron merge errors.
     """
 
-    # Distance (μm) beyond which a node is considered off the ground truth
-    far_dist_threshold = 100
+    far_dist_threshold = 50       # μm beyond which a node is far from GT
+    near_dist_threshold = 5       # μm within which a node overlaps GT
+    min_intersection_length = 50  # μm longest path for sustained GT overlap
+    max_gap_length = 5            # μm off-GT gap bridged between on-GT runs
+    repeat_site_dist = 20         # μm NMS radius across off-GT components
+    site_prefix = "merge"
+    cable_col = "Added Cable Length (μm)"
 
-    # Distance (μm) within which a node is considered on the ground truth
-    near_dist_threshold = 10
-
-    # Cable length (μm) a fragment must follow the ground truth to intersect
-    min_intersection_length = 50
-
-    # Radius (μm) used to prune near-gt nodes when measuring added cable
-    overlap_dist_threshold = 50
-
-    # Distance (μm) within which two sites on one fragment are the same site
-    repeat_site_dist = 40
-
-    def __init__(self, verbose=True):
+    def __init__(
+        self,
+        verbose=True,
+        far_dist_threshold=None,
+        near_dist_threshold=None,
+        min_intersection_length=None,
+        max_gap_length=None,
+        repeat_site_dist=None,
+    ):
         """
-        Instantiates a MergeCountMetric object.
+        Instantiates a MergeCountMetric object. Any threshold left as None
+        falls back to the corresponding class attribute.
 
         Parameters
         ----------
         verbose : bool, optional
             Indication of whether to display a progress bar. Default is True.
+        far_dist_threshold, near_dist_threshold, min_intersection_length,
+        max_gap_length, repeat_site_dist : float, optional
+            Per-instance overrides for the class-level distance thresholds.
         """
-        # Call parent class
         super().__init__(verbose=verbose)
+        for attr, val in (
+            ("far_dist_threshold", far_dist_threshold),
+            ("near_dist_threshold", near_dist_threshold),
+            ("min_intersection_length", min_intersection_length),
+            ("max_gap_length", max_gap_length),
+            ("repeat_site_dist", repeat_site_dist),
+        ):
+            if val is not None:
+                setattr(self, attr, val)
 
-        # Instance attributes
         self.fragments_with_merge = set()
         self.merge_sites = list()
         self.name = "# Merges"
@@ -557,8 +570,7 @@ class MergeCountMetric(SkeletonMetric):
     # --- Core Routines ---
     def __call__(self, gt_graphs, fragment_graphs):
         """
-        Counts the number of split merges in each of the given ground truth
-        graphs.
+        Counts merge errors in each of the given ground truth graphs.
 
         Parameters
         ----------
@@ -567,32 +579,22 @@ class MergeCountMetric(SkeletonMetric):
         fragment_graphs : Dict[str, FragmentGraph]
             Graphs corresponding to the predicted segmentation.
 
-        Results
+        Returns
         -------
         results : pandas.DataFrame
-            DataFrame where the indices are the dictionary keys and values are
-            stored under a column called "self.name".
+            DataFrame indexed by GT graph name with counts under "self.name".
         """
-        # Build label -> fragment lookup once
         label_to_fragments = defaultdict(list)
         for fragment_graph in fragment_graphs.values():
             label_to_fragments[fragment_graph.label].append(fragment_graph)
 
-        # Main
         self.merge_sites = list()
+        self.fragments_with_merge = set()
         for gt_graph in self.get_iterator(gt_graphs.values()):
-            # Build ground truth kd-tree
-            gt_graph.set_kdtree()
+            self._search_gt_graph(gt_graph, label_to_fragments)
 
-            # Search intersecting fragments
-            for label in gt_graph.node_labels():
-                for fragment_graph in label_to_fragments.get(label, []):
-                    self.search_for_merges(gt_graph, fragment_graph)
-
-        # Postprocess merge sites
         self.remove_repeat_merge_sites()
 
-        # Compile results
         results = dict()
         for name in gt_graphs:
             if len(self.merge_sites) > 0:
@@ -602,10 +604,52 @@ class MergeCountMetric(SkeletonMetric):
             results[name] = num_merges
         return self.reformat(results)
 
-    def search_for_merges(self, gt_graph, fragment_graph):
+    def _search_gt_graph(self, gt_graph, label_to_fragments):
+        """Searches all intersecting fragments for one GT graph."""
+        gt_graph.set_kdtree()
+        for label in gt_graph.node_labels():
+            fragments = label_to_fragments.get(label, [])
+            if not fragments:
+                continue
+            labeled_nodes = gt_graph.nodes_with_label(label)
+            if len(labeled_nodes) == 0:
+                continue
+            labeled_kdtree = KDTree(gt_graph.node_xyz_arr(labeled_nodes))
+            for fragment_graph in fragments:
+                self.search_for_merges(
+                    gt_graph,
+                    fragment_graph,
+                    labeled_nodes=labeled_nodes,
+                    labeled_kdtree=labeled_kdtree,
+                )
+
+    def _project_to_gt(
+        self,
+        gt_graph,
+        fragment_graph,
+        labeled_nodes=None,
+        labeled_kdtree=None,
+    ):
+        """Projects fragment nodes onto the nearest GT nodes with its label."""
+        if labeled_nodes is None:
+            labeled_nodes = gt_graph.nodes_with_label(fragment_graph.label)
+        if len(labeled_nodes) == 0:
+            return None, None, None
+        if labeled_kdtree is None:
+            labeled_kdtree = KDTree(gt_graph.node_xyz_arr(labeled_nodes))
+        dists, idxs = labeled_kdtree.query(fragment_graph.node_xyz_arr())
+        return labeled_nodes, dists, idxs
+
+    def search_for_merges(
+        self,
+        gt_graph,
+        fragment_graph,
+        labeled_nodes=None,
+        labeled_kdtree=None,
+    ):
         """
-        Searches for potential merge errors in a fragment graph by comparing
-        it to a ground truth graph.
+        Searches for merge errors in a fragment graph by comparing it to a
+        ground truth graph.
 
         Parameters
         ----------
@@ -613,118 +657,167 @@ class MergeCountMetric(SkeletonMetric):
             Graph to be evaluated.
         fragment_graph : FragmentGraph
             Graph corresponding to a segment in the predicted segmentation.
+        labeled_nodes : numpy.ndarray, optional
+            Precomputed GT node IDs carrying "fragment_graph.label".
+        labeled_kdtree : scipy.spatial.KDTree, optional
+            Precomputed KD-tree built over "labeled_nodes".
         """
-        # Build KD-tree from only gt_graph nodes with this fragment's class label.
-        # Using the full graph would cause false positives when multiple fragments map
-        # to the same class, since adjacent ground-truth neurons can be spatially close.
-        labeled_nodes = gt_graph.nodes_with_label(fragment_graph.label)
-        if len(labeled_nodes) == 0:
+        labeled_nodes, dists, _ = self._project_to_gt(
+            gt_graph, fragment_graph, labeled_nodes, labeled_kdtree
+        )
+        if labeled_nodes is None:
             return
 
-        # Distance from every fragment node to the labeled ground truth
-        labeled_kdtree = KDTree(gt_graph.node_xyz_arr(labeled_nodes))
-        dists, _ = labeled_kdtree.query(fragment_graph.node_xyz_arr())
+        near_nodes, far_nodes = self._partition_nodes(fragment_graph, dists)
+        for site, region, comp_id in self.find_merge_junctions(
+            fragment_graph, near_nodes, far_nodes, dists
+        ):
+            self.record_merge_site(
+                gt_graph,
+                fragment_graph,
+                site,
+                region,
+                component_id=comp_id,
+            )
 
-        # Each far component that reaches ground truth marks a merge site
-        for component in self.find_far_components(fragment_graph, dists):
-            site = self.find_merge_site(fragment_graph, component, dists)
-            if site is not None:
-                self.record_merge_site(
-                    gt_graph, fragment_graph, site, component
-                )
+    # --- 1. Overlap Partition ---
+    def _partition_nodes(self, fragment_graph, dists):
+        """Partitions nodes into sustained overlap (N) and off-GT (N-bar)."""
+        near_nodes = {
+            i
+            for i in fragment_graph.nodes
+            if dists[i] <= self.near_dist_threshold
+        }
+        far_nodes = set(fragment_graph.nodes) - near_nodes
+        self._bridge_short_gaps(fragment_graph, near_nodes, far_nodes)
 
-    def find_far_components(self, fragment_graph, dists):
+        for comp in list(fragment_graph.connected_components(near_nodes)):
+            if (
+                fragment_graph.longest_path_length(comp)
+                < self.min_intersection_length
+            ):
+                far_nodes |= comp
+                near_nodes -= comp
+        return near_nodes, far_nodes
+
+    def _bridge_short_gaps(self, fragment_graph, near_nodes, far_nodes):
+        """Absorbs short off-GT gaps bounded on >=2 sides by near_nodes."""
+        if self.max_gap_length <= 0:
+            return
+        for gap in list(fragment_graph.connected_components(far_nodes)):
+            boundary = [
+                (i, j)
+                for i in gap
+                for j in fragment_graph.neighbors(i)
+                if j in near_nodes
+            ]
+            if len({j for _, j in boundary}) < 2:
+                continue
+            gap_cable = fragment_graph.cable_length(gap) + sum(
+                fragment_graph.physical_dist(i, j) for i, j in boundary
+            )
+            if gap_cable < self.max_gap_length:
+                near_nodes |= gap
+                far_nodes -= gap
+
+    # --- 2. Merge Junctions ---
+    def find_merge_junctions(
+        self, fragment_graph, near_nodes, far_nodes, dists
+    ):
         """
-        Finds connected components of fragment nodes that are far from the
-        labeled ground truth and are anchored by a leaf that lies beyond
-        "far_dist_threshold".
+        Finds merge junctions where a fragment leaves sustained GT overlap
+        and either reaches beyond "far_dist_threshold" or forms a far bridge.
 
         Parameters
         ----------
         fragment_graph : FragmentGraph
             Graph corresponding to a segment in the predicted segmentation.
+        near_nodes : Set[int]
+            Sustained overlapping fragment node IDs.
+        far_nodes : Set[int]
+            Non-overlapping fragment node IDs.
         dists : numpy.ndarray
             Distance from each fragment node to the labeled ground truth.
 
         Yields
         ------
-        Set[int]
-            Node IDs forming a single far component.
+        Tuple[int, Set[int], int]
+            "(site_node, region, component_id)" for each merge junction.
         """
-        # Partition nodes into near and far
-        near_dist = MergeCountMetric.near_dist_threshold
-        far_dist = MergeCountMetric.far_dist_threshold
-        far_nodes = {i for i in fragment_graph.nodes if dists[i] > near_dist}
-        near_nodes = set(fragment_graph.nodes) - far_nodes
+        junctions = [
+            (a, b)
+            for a in far_nodes
+            for b in fragment_graph.neighbors(a)
+            if b in near_nodes
+        ]
+        if not junctions:
+            return
 
-        # Absorb near runs that only brush past the ground truth
-        min_length = MergeCountMetric.min_intersection_length
-        for intersection in fragment_graph.connected_components(near_nodes):
-            if fragment_graph.cable_length(intersection) < min_length:
-                far_nodes |= intersection
+        owner, max_dist = self._nearest_junction(
+            fragment_graph, junctions, far_nodes, dists
+        )
+        merge_juncs = self._label_merge_junctions(
+            fragment_graph, owner, max_dist, dists
+        )
+        if not merge_juncs:
+            return
 
-        # Ignore components not anchored by a far leaf
-        for component in fragment_graph.connected_components(far_nodes):
-            if any(
-                fragment_graph.degree[i] == 1 and dists[i] > far_dist
-                for i in component
-            ):
-                yield component
+        regions = defaultdict(set)
+        for node, junc in owner.items():
+            regions[junc].add(node)
 
-    def find_merge_site(self, fragment_graph, component, dists):
-        """
-        Finds the node where a far component meets the ground truth.
+        node_to_comp = {
+            node: min(comp)
+            for comp in fragment_graph.connected_components(far_nodes)
+            for node in comp
+        }
+        for a, b in sorted(merge_juncs):
+            yield b, regions[(a, b)], node_to_comp[a]
 
-        Parameters
-        ----------
-        fragment_graph : FragmentGraph
-            Graph corresponding to a segment in the predicted segmentation.
-        component : Set[int]
-            Node IDs forming a far component.
-        dists : numpy.ndarray
-            Distance from each fragment node to the labeled ground truth.
+    @staticmethod
+    def _nearest_junction(fragment_graph, junctions, far_nodes, dists):
+        """Multi-source Dijkstra on F[far_nodes] from all junction edges."""
+        heap = [
+            (fragment_graph.physical_dist(a, b), (a, b), a, float(dists[a]))
+            for a, b in junctions
+        ]
+        heapq.heapify(heap)
 
-        Returns
-        -------
-        int or None
-            Node ID where the component meets the ground truth, or None if it
-            never reaches the ground truth.
-        """
-        boundary = set()
-        for i in component:
-            for j in fragment_graph.neighbors(i):
-                if j not in component:
-                    boundary.add(j)
-        return min(boundary, key=lambda j: dists[j]) if boundary else None
+        owner, max_dist = dict(), dict()
+        while heap:
+            path_dist, junc, u, mu = heapq.heappop(heap)
+            if u in owner:
+                continue
+            owner[u] = junc
+            max_dist[u] = mu
+            for v in fragment_graph.neighbors(u):
+                if v in far_nodes and v not in owner:
+                    nd = path_dist + fragment_graph.physical_dist(u, v)
+                    nmu = max(mu, float(dists[v]))
+                    heapq.heappush(heap, (nd, junc, v, nmu))
+        return owner, max_dist
 
-    def record_merge_site(
-        self, gt_graph, fragment_graph, fragment_node, component
+    def _label_merge_junctions(self, fragment_graph, owner, max_dist, dists):
+        """Labels junctions reaching > d_far or bounding a far bridge."""
+        far_dist = self.far_dist_threshold
+        merge_juncs = {owner[v] for v in owner if dists[v] > far_dist}
+        for v, junc_v in owner.items():
+            for w in fragment_graph.neighbors(v):
+                if w in owner and v < w and owner[w] != junc_v:
+                    if max(max_dist[v], max_dist[w]) > far_dist:
+                        merge_juncs.update((junc_v, owner[w]))
+        return merge_juncs
+
+    # --- 3. Recording & Deduplication ---
+    def _record_site(
+        self, gt_graph, fragment_graph, fragment_node, cable_val, comp_key=None
     ):
-        """
-        Saves a merge site to an internal data structure, after moving it to a
-        nearby branching point when one exists.
-
-        Parameters
-        ----------
-        gt_graph : LabeledGraph
-            Graph to be evaluated.
-        fragment_graph : FragmentGraph
-            Graph corresponding to a segment in the predicted segmentation.
-        fragment_node : int
-            Node ID in the fragment graph corresponding to the candidate site.
-        component : Set[int]
-            Node IDs of the far component that produced this site. Its cable
-            length is the cable added by this merge.
-        """
-        # Move site to nearby branching point if possible
+        """Snaps a site to a nearby branch point and appends it to records."""
         fragment_node = gutil.search_branching_node(
             fragment_graph, gt_graph.kdtree, fragment_node
         )
-
-        # Record site as merge mistake
         voxel = fragment_graph.node_voxel[fragment_node]
         xyz = fragment_graph.node_xyz(fragment_node)
-        added_length = fragment_graph.cable_length(component)
 
         gt_graph.labels_with_merge.add(fragment_graph.label)
         self.fragments_with_merge.add(fragment_graph.name)
@@ -736,55 +829,106 @@ class MergeCountMetric(SkeletonMetric):
                 "Label": fragment_graph.label,
                 "Voxel": tuple(map(int, voxel)),
                 "World": tuple([float(round(t, 2)) for t in xyz]),
-                "Added Cable Length (μm)": round(float(added_length), 2),
+                self.cable_col: round(float(cable_val), 2),
+                "_component_key": comp_key,
+                "_node_id": int(fragment_node),
             }
         )
 
-    # --- Helpers ---
+    def record_merge_site(
+        self,
+        gt_graph,
+        fragment_graph,
+        fragment_node,
+        component,
+        component_id=None,
+    ):
+        """
+        Saves a merge site after snapping it to a nearby branching point.
+
+        Parameters
+        ----------
+        gt_graph : LabeledGraph
+            Graph to be evaluated.
+        fragment_graph : FragmentGraph
+            Graph corresponding to a segment in the predicted segmentation.
+        fragment_node : int
+            Node ID in the fragment graph corresponding to the candidate site.
+        component : Set[int]
+            Node IDs of the junction region that produced this site.
+        component_id : int, optional
+            Connected component ID of F[far_nodes] containing this junction.
+        """
+        comp_key = (
+            (gt_graph.name, component_id) if component_id is not None else None
+        )
+        self._record_site(
+            gt_graph,
+            fragment_graph,
+            fragment_node,
+            fragment_graph.cable_length(component),
+            comp_key=comp_key,
+        )
+
     def add_merge_site_names(self):
-        """
-        Assigns unique name to detected merge sites.
-        """
-        row_names = list()
-        for i, _ in enumerate(self.merge_sites.index, 1):
-            row_names.append(f"merge-{i}.swc")
-        self.merge_sites.index = row_names
+        """Assigns unique names to detected merge sites."""
+        self.merge_sites.index = [
+            f"{self.site_prefix}-{i}.swc"
+            for i in range(1, len(self.merge_sites) + 1)
+        ]
         self.merge_sites.index.name = "Merge_ID"
+
+    def _suppress_group(self, idxs):
+        """Returns indices in one fragment group suppressed by greedy NMS."""
+        sites = self.merge_sites
+        idxs.sort(
+            key=lambda i: (
+                -sites[i].get(self.cable_col, 0.0),
+                sites[i].get("_node_id", i),
+                sites[i]["World"],
+            )
+        )
+        xyz_arr = [sites[i]["World"] for i in idxs]
+        kdtree = KDTree(xyz_arr)
+        suppressed = set()
+        for i, xyz in zip(idxs, xyz_arr):
+            if i in suppressed:
+                continue
+            comp_i = sites[i].get("_component_key")
+            for n in kdtree.query_ball_point(xyz, self.repeat_site_dist):
+                j = idxs[n]
+                comp_j = sites[j].get("_component_key")
+                if j != i and (
+                    comp_i is None or comp_j is None or comp_i != comp_j
+                ):
+                    suppressed.add(j)
+        return suppressed
 
     def remove_repeat_merge_sites(self):
         """
-        Removes merge sites that are spatially redundant, meaning they arise
-        from the same fragment and lie within "repeat_site_dist" of each other.
-        Sites from different fragments are distinct mistakes and are never
-        combined. Sites from the same fragment detected from different ground
-        truth graph perspectives (which happens when a segment merges two
-        neurons) are deduplicated here to avoid double-counting.
+        Applies greedy 3D NMS within each fragment: ranks sites by descending
+        cable length (ties broken by node ID) and suppresses neighbors within
+        "repeat_site_dist" that come from a different non-overlapping
+        component.
         """
         if len(self.merge_sites) == 0:
             self.merge_sites = pd.DataFrame()
             return
 
-        # Group sites by the fragment they arise from. Using Fragment_Name
-        # (not Label) so that the same merge site detected from two different
-        # ground truth graph perspectives collapses into one entry.
         groups = defaultdict(list)
         for i, site in enumerate(self.merge_sites):
             groups[site["Fragment_Name"]].append(i)
 
-        # Search for repeat sites within each group
         rm_idxs = set()
         for idxs in groups.values():
-            xyz_arr = [self.merge_sites[i]["World"] for i in idxs]
-            kdtree = KDTree(xyz_arr)
-            for i, xyz in zip(idxs, xyz_arr):
-                if i not in rm_idxs:
-                    nbs = kdtree.query_ball_point(
-                        xyz, MergeCountMetric.repeat_site_dist
-                    )
-                    rm_idxs |= {idxs[n] for n in nbs if idxs[n] != i}
+            rm_idxs |= self._suppress_group(idxs)
 
-        # Remove repeat sites
-        self.merge_sites = pd.DataFrame(self.merge_sites).drop(rm_idxs)
+        kept = [
+            {k: v for k, v in site.items() if not k.startswith("_")}
+            for i, site in enumerate(self.merge_sites)
+            if i not in rm_idxs
+        ]
+        self.merge_sites = pd.DataFrame(kept)
         self.add_merge_site_names()
 
 
