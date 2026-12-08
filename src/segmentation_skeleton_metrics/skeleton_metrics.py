@@ -868,6 +868,176 @@ class MergeCountMetric(SkeletonMetric):
         self.add_merge_site_names()
 
 
+class SelfMergeCountMetric(MergeCountMetric):
+    """
+    A skeleton metric subclass that counts self merges, where a fragment
+    connects two parts of the same ground truth graph that are far apart
+    along that graph.
+    """
+
+    name = "# Self Merges"
+    min_shortcut_length = 100     # μm GT detour skipped to count as a jump
+    min_intersection_length = 30  # μm fragment cable required on each side
+    site_prefix = "self-merge"
+    cable_col = "GT Path Length (μm)"
+
+    def __init__(
+        self,
+        verbose=True,
+        min_shortcut_length=None,
+        near_dist_threshold=None,
+        min_intersection_length=None,
+        repeat_site_dist=None,
+    ):
+        """
+        Instantiates a SelfMergeCountMetric object. Any threshold left as None
+        falls back to the corresponding class attribute.
+
+        Parameters
+        ----------
+        verbose : bool, optional
+            Indication of whether to display a progress bar. Default is True.
+        min_shortcut_length, near_dist_threshold, min_intersection_length,
+        repeat_site_dist : float, optional
+            Per-instance overrides for the class-level distance thresholds.
+        """
+        super().__init__(
+            verbose=verbose,
+            near_dist_threshold=near_dist_threshold,
+            min_intersection_length=min_intersection_length,
+            repeat_site_dist=repeat_site_dist,
+        )
+        if min_shortcut_length is not None:
+            self.min_shortcut_length = min_shortcut_length
+
+    def search_for_merges(
+        self,
+        gt_graph,
+        fragment_graph,
+        labeled_nodes=None,
+        labeled_kdtree=None,
+    ):
+        """
+        Searches for self merges in a fragment graph by comparing it to a
+        ground truth graph.
+
+        Parameters
+        ----------
+        gt_graph : LabeledGraph
+            Graph to be evaluated.
+        fragment_graph : FragmentGraph
+            Graph corresponding to a segment in the predicted segmentation.
+        labeled_nodes : numpy.ndarray, optional
+            Precomputed GT node IDs carrying "fragment_graph.label".
+        labeled_kdtree : scipy.spatial.KDTree, optional
+            Precomputed KD-tree built over "labeled_nodes".
+        """
+        # Root ground truth once for geodesic path length queries
+        if gt_graph.node_parent is None:
+            gt_graph.set_rooted_tree()
+
+        # Project fragment nodes onto the labeled ground truth
+        labeled_nodes, dists, idxs = self._project_to_gt(
+            gt_graph, fragment_graph, labeled_nodes, labeled_kdtree
+        )
+        if labeled_nodes is None:
+            return
+        gt_nodes = {
+            i: labeled_nodes[idxs[i]]
+            for i in fragment_graph.nodes
+            if dists[i] <= self.near_dist_threshold
+        }
+
+        # Iteratively prune short grazing runs and recompute jumps
+        jumps = self.find_jumps(gt_graph, fragment_graph, gt_nodes)
+        while jumps:
+            short_nodes = self.find_short_runs(fragment_graph, gt_nodes, jumps)
+            if not short_nodes:
+                break
+            for i in short_nodes:
+                del gt_nodes[i]
+            jumps = self.find_jumps(gt_graph, fragment_graph, gt_nodes)
+
+        # Record each remaining jump as a self-merge site
+        for fragment_node, (_, gt_path_length) in jumps.items():
+            self._record_site(
+                gt_graph, fragment_graph, fragment_node, gt_path_length
+            )
+
+    def find_jumps(self, gt_graph, fragment_graph, gt_nodes):
+        """
+        Finds fragment nodes where the GT projection jumps by more than
+        "min_shortcut_length" beyond the traversed fragment cable.
+
+        Parameters
+        ----------
+        gt_graph : LabeledGraph
+            Graph to be evaluated.
+        fragment_graph : FragmentGraph
+            Graph corresponding to a segment in the predicted segmentation.
+        gt_nodes : Dict[int, int]
+            Closest GT node for each on-GT fragment node.
+
+        Returns
+        -------
+        Dict[int, Tuple[int, float]]
+            Maps each jump node to "(parent_node, gt_path_length)".
+        """
+        jumps = dict()
+        for component in nx.connected_components(fragment_graph):
+            # Start DFS from any on-GT node in this component
+            root = next((i for i in component if i in gt_nodes), None)
+            if root is None:
+                continue
+
+            # Track last on-GT anchor and fragment cable since that anchor
+            anchors = dict()
+            for i, j in nx.dfs_edges(fragment_graph, source=root):
+                anchor, length = (i, 0.0) if i in gt_nodes else anchors[i]
+                length += fragment_graph.physical_dist(i, j)
+                anchors[j] = (anchor, length)
+
+                # Flag jump if GT geodesic detour exceeds min_shortcut_length
+                if j in gt_nodes:
+                    max_length = length + self.min_shortcut_length
+                    gt_i, gt_j = gt_nodes[anchor], gt_nodes[j]
+                    if gt_graph.path_length(gt_i, gt_j, max_length) == np.inf:
+                        jumps[j] = (i, gt_graph.path_length(gt_i, gt_j))
+        return jumps
+
+    def find_short_runs(self, fragment_graph, gt_nodes, jumps):
+        """
+        Finds on-GT nodes belonging to runs shorter than
+        "min_intersection_length" after cutting the fragment at every jump.
+
+        Parameters
+        ----------
+        fragment_graph : FragmentGraph
+            Graph corresponding to a segment in the predicted segmentation.
+        gt_nodes : Dict[int, int]
+            Closest GT node for each on-GT fragment node.
+        jumps : Dict[int, Tuple[int, float]]
+            Jump map returned by "find_jumps".
+
+        Returns
+        -------
+        Set[int]
+            On-GT fragment node IDs belonging to short runs.
+        """
+        # Cut fragment at jump edges and accumulate on-GT cable per run
+        cuts = {frozenset((i, j)) for j, (i, _) in jumps.items()}
+        runs = {i: i for i in fragment_graph.nodes}
+        lengths = defaultdict(float)
+        for i, j in nx.dfs_edges(fragment_graph):
+            runs[j] = j if frozenset((i, j)) in cuts else runs[i]
+            if i in gt_nodes and j in gt_nodes and runs[i] == runs[j]:
+                lengths[runs[j]] += fragment_graph.physical_dist(i, j)
+
+        # Return on-GT nodes in runs below min_intersection_length
+        min_length = self.min_intersection_length
+        return {i for i in gt_nodes if lengths[runs[i]] < min_length}
+
+
 class ERLMetric(SkeletonMetric):
     """
     A skeleton metric subclass that computes the expected run length (ERL).
