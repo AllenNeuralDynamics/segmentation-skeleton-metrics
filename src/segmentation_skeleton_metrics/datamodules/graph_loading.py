@@ -248,31 +248,29 @@ class GraphLoader:
             Dictionary where the keys are unique identifiers (i.e. SWC
             filenames) and values are the corresponding SkeletonGraphs.
         """
-        # Initializations
+        # Read raw SWC dictionaries
         swc_dicts = self.swc_reader(swc_pointer)
         pbar = self.manual_progress_bar(len(swc_dicts), desc="Build Graphs")
 
-        # Main
+        # Build graphs sequentially for very large sets to avoid IPC overhead
         graphs = dict()
         if len(swc_dicts) > 10**4:
-            while len(swc_dicts) > 0:
-                swc_dict = swc_dicts.pop()
-                graphs.update(self.to_graph(swc_dict))
+            while swc_dicts:
+                graphs.update(self.to_graph(swc_dicts.pop()))
                 if self.verbose:
                     pbar.update(1)
-        else:
-            with ProcessPoolExecutor() as executor:
-                # Assign processes
-                processes = list()
-                while len(swc_dicts) > 0:
-                    swc_dict = swc_dicts.pop()
-                    processes.append(executor.submit(self.to_graph, swc_dict))
+            return graphs
 
-                # Store results
-                for process in as_completed(processes):
-                    graphs.update(process.result())
-                    if self.verbose:
-                        pbar.update(1)
+        # Otherwise build graphs in parallel across worker processes
+        with ProcessPoolExecutor() as executor:
+            futures = [
+                executor.submit(self.to_graph, swc_dicts.pop())
+                for _ in range(len(swc_dicts))
+            ]
+            for future in as_completed(futures):
+                graphs.update(future.result())
+                if self.verbose:
+                    pbar.update(1)
         return graphs
 
     def to_graph(self, swc_dict):
@@ -354,6 +352,29 @@ class GraphLoader:
         return graph
 
     # --- Label Graphs ---
+    @staticmethod
+    def _iter_node_batches(graph, max_dist=128, max_size=128):
+        """Yields spatially localized batches of node IDs along DFS order."""
+        batch, visited, root = set(), set(), None
+        for i, j in nx.dfs_edges(graph):
+            if not batch:
+                root = i
+                batch.add(i)
+                visited.add(i)
+
+            if graph.dist(root, j) > max_dist or len(batch) >= max_size:
+                yield batch
+                batch = set()
+
+            if j not in visited:
+                batch.add(j)
+                visited.add(j)
+                if len(batch) == 1:
+                    root = j
+
+        if batch:
+            yield batch
+
     def _label_graph(self, graph):
         """
         Assigns labels to graph nodes by indexing a segmentation mask using
@@ -364,44 +385,17 @@ class GraphLoader:
         graph : LabeledGraph
             Graph to be labeled.
         """
+        # Fetch patch labels concurrently for spatially localized node batches
         with ThreadPoolExecutor() as executor:
-            # Assign threads
-            batch = set()
-            threads = list()
-            visited = set()
-            for i, j in nx.dfs_edges(graph):
-                # Check whether to start new batch
-                if len(batch) == 0:
-                    root = i
-                    batch.add(i)
-                    visited.add(i)
-
-                # Check whether to submit batch
-                is_node_far = graph.dist(root, j) > 128
-                is_batch_full = len(batch) >= 128
-                if is_node_far or is_batch_full:
-                    threads.append(
-                        executor.submit(self.get_patch_labels, graph, batch)
-                    )
-                    batch = set()
-
-                # Visit j
-                if j not in visited:
-                    batch.add(j)
-                    visited.add(j)
-                    if len(batch) == 1:
-                        root = j
-
-            # Submit last batch
-            threads.append(
+            futures = [
                 executor.submit(self.get_patch_labels, graph, batch)
-            )
+                for batch in self._iter_node_batches(graph)
+            ]
 
-            # Store results
+            # Write returned labels onto the graph
             graph.init_node_labels()
-            for thread in as_completed(threads):
-                node_to_label = thread.result()
-                for i, label in node_to_label.items():
+            for future in as_completed(futures):
+                for i, label in future.result().items():
                     graph.node_label[i] = str(label)
 
     def get_patch_labels(self, graph, nodes):
