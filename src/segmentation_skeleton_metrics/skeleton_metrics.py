@@ -315,6 +315,55 @@ class OmitLengthsMetric(SkeletonMetric):
         self.truncation_lengths = []
         self.records = []
 
+    def _append_record(self, neuron, kind, length, num_nodes, xyz):
+        """Appends one omit-region record and updates summary length lists."""
+        if kind == "truncation":
+            self.truncation_lengths.append(length)
+        else:
+            self.split_lengths.append(length)
+        x, y, z = xyz
+        self.records.append(
+            {
+                "neuron": neuron,
+                "type": kind,
+                "length": length,
+                "num_nodes": num_nodes,
+                "x": x,
+                "y": y,
+                "z": z,
+            }
+        )
+
+    def _classify_graph(self, name, graph):
+        """Classifies omit components and zero-length splits for one graph."""
+        zero_nodes = set(np.where(graph.node_label == "0")[0])
+        leaf_nodes = set(graph.leafs())
+
+        # Classify label=0 connected components as splits or truncations
+        split_count, truncation_count = 0, 0
+        for comp in graph.connected_components(zero_nodes):
+            length = graph.cable_length(comp)
+            xyz = graph.node_xyz_arr(list(comp)).mean(axis=0)
+            if comp & leaf_nodes:
+                self._append_record(name, "truncation", length, len(comp), xyz)
+                truncation_count += 1
+            else:
+                self._append_record(name, "split", length, len(comp), xyz)
+                split_count += 1
+
+        # Count zero-length splits where adjacent nodes have different labels
+        for i, j in graph.edges():
+            li, lj = graph.node_label[i], graph.node_label[j]
+            if li != "0" and lj != "0" and li != lj:
+                mid = (graph.node_xyz(i) + graph.node_xyz(j)) / 2
+                self._append_record(name, "split", 0, 0, mid)
+                split_count += 1
+
+        # Record a 0-length entry for split-free neurons
+        if split_count == 0:
+            self._append_record(name, "split", 0, 0, (np.nan, np.nan, np.nan))
+        return split_count, truncation_count
+
     def __call__(self, gt_graphs):
         """
         Classifies every label=0 connected component in each graph as a split
@@ -330,86 +379,24 @@ class OmitLengthsMetric(SkeletonMetric):
         results : pandas.DataFrame
             Per-graph counts of splits and truncations in separate columns.
         """
+        # Reset per-run accumulators
         self.split_lengths = []
         self.truncation_lengths = []
         self.records = []
         self.n_neurons = 0
         self.n_truncated = 0
-        results = dict()
 
+        # Classify omit regions for each ground truth graph
+        results = dict()
         for name, graph in self.get_iterator(gt_graphs.items()):
             self.n_neurons += 1
-            zero_nodes = set(np.where(graph.node_label == "0")[0])
-            leaf_nodes = set(graph.leafs())
-
-            split_count = 0
-            truncation_count = 0
-            for component in graph.connected_components(zero_nodes):
-                length = graph.cable_length(component)
-                is_truncation = bool(component & leaf_nodes)
-                if is_truncation:
-                    self.truncation_lengths.append(length)
-                    truncation_count += 1
-                else:
-                    self.split_lengths.append(length)
-                    split_count += 1
-                x, y, z = graph.node_xyz_arr(list(component)).mean(axis=0)
-                self.records.append(
-                    {
-                        "neuron": name,
-                        "type": "truncation" if is_truncation else "split",
-                        "length": length,
-                        "num_nodes": len(component),
-                        "x": x,
-                        "y": y,
-                        "z": z,
-                    }
-                )
-
-            # Zero-length splits: adjacent nodes with different non-zero labels
-            for i, j in graph.edges():
-                li, lj = graph.node_label[i], graph.node_label[j]
-                if li != "0" and lj != "0" and li != lj:
-                    self.split_lengths.append(0)
-                    split_count += 1
-                    x, y, z = (
-                        graph.node_xyz(i) + graph.node_xyz(j)
-                    ) / 2
-                    self.records.append(
-                        {
-                            "neuron": name,
-                            "type": "split",
-                            "length": 0,
-                            "num_nodes": 0,
-                            "x": x,
-                            "y": y,
-                            "z": z,
-                        }
-                    )
-
-            # Include 0 for neurons with no splits
-            if split_count == 0:
-                self.split_lengths.append(0)
-                self.records.append(
-                    {
-                        "neuron": name,
-                        "type": "split",
-                        "length": 0,
-                        "num_nodes": 0,
-                        "x": np.nan,
-                        "y": np.nan,
-                        "z": np.nan,
-                    }
-                )
-
+            split_count, truncation_count = self._classify_graph(name, graph)
             if truncation_count > 0:
                 self.n_truncated += 1
-
             results[name] = {
                 "# Splits": split_count,
                 "# Truncations": truncation_count,
             }
-
         return pd.DataFrame.from_dict(results, orient="index")
 
     def save_lengths(
