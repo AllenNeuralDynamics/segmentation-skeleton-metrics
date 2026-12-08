@@ -79,6 +79,7 @@ def plot_omit_length_distributions(
     str
         Path to the saved figure.
     """
+    # Configure figure layout and title
     palette = THEMES[theme]
     columns = [
         ("Splits", split_lengths, palette["splits"]),
@@ -102,9 +103,12 @@ def plot_omit_length_distributions(
             fontweight="bold",
             color=palette["text_primary"],
         )
+
+        # Draw split and truncation columns
         for j, (name, lengths, color) in enumerate(columns):
             _draw_column(axes[0][j], axes[1][j], name, lengths, color, palette)
 
+        # Save figure and release memory
         path = os.path.join(output_dir, filename)
         fig.savefig(
             path,
@@ -300,6 +304,7 @@ def _set_heading(ax, name, values, palette):
     palette : dict
         Theme that supplies the text colors.
     """
+    # Set column title
     ax.set_title(
         name,
         loc="left",
@@ -308,6 +313,8 @@ def _set_heading(ax, name, values, palette):
         fontweight="bold",
         color=palette["text_primary"],
     )
+
+    # Format summary statistics subtitle
     if values.size > 0:
         n_zero = int(np.count_nonzero(values == 0))
         count = f"n = {values.size:,}"
@@ -320,6 +327,8 @@ def _set_heading(ax, name, values, palette):
         )
     else:
         summary = "n = 0"
+
+    # Render summary text above the axes
     ax.text(
         0.0,
         1.02,
