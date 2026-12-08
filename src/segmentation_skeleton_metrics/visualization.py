@@ -36,6 +36,7 @@ def save_mips(graph_list, output_dir, filename, dilation=16):
 
 
 def _rasterize_graphs(graph_list, dilation):
+    """Rasterizes skeleton graphs into XY, XZ, and YZ RGB MIP arrays."""
     colors = _get_colors()
     struct2d = np.ones((dilation,) * 2, dtype=bool)
     min_voxel, shape = _get_combined_bbox(graph_list)
@@ -62,6 +63,7 @@ def _rasterize_graphs(graph_list, dilation):
 def _paint_projections(
     mip_xy, mip_xz, mip_yz, z, y, x, color, struct2d, dilation
 ):
+    """Paints a dilated connected component onto all three orthogonal MIPs."""
     for (a, b), mip in [
         ((y, x), mip_xy),
         ((z, x), mip_xz),
@@ -72,6 +74,7 @@ def _paint_projections(
 
 
 def _make_dilated_local(a, b, mip_shape, struct2d, pad):
+    """Builds a dilated local binary mask and clamped slice for one MIP."""
     a_min, b_min = a.min(), b.min()
     a_max, b_max = a.max(), b.max()
 
@@ -100,6 +103,7 @@ def _make_dilated_local(a, b, mip_shape, struct2d, pad):
 
 
 def _get_combined_bbox(graph_list):
+    """Computes the combined minimum voxel and bounding shape across graphs."""
     min_voxel = np.full(3, np.inf)
     max_voxel = np.full(3, -np.inf)
     for graph in graph_list:
