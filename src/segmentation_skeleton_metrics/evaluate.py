@@ -23,7 +23,6 @@ from segmentation_skeleton_metrics.skeleton_metrics import (
     MergedEdgePercentMetric,
     OmitEdgePercentMetric,
     SplitEdgePercentMetric,
-    SplitCountMetric,
     OmitLengthsMetric,
     SplitRateMetric,
     EdgeAccuracyMetric,
@@ -136,7 +135,7 @@ class Evaluator:
         Indication of whether to display progress bars and printout results.
     metrics : dict
         Core evaluation metrics mapping metric names to metric objects:
-        - "# Splits": SplitCountMetric
+        - "OmitLengths": OmitLengthsMetric
         - "# Merges": MergeCountMetric
         - "% Split Edges": SplitEdgePercentMetric
         - "% Omit Edges": OmitEdgePercentMetric
@@ -206,34 +205,37 @@ class Evaluator:
         if self.verbose:
             print("\n(3) Compute Metrics")
 
-        # Core metrics
+        # Compute core metrics
         results = self.init_results(gt_graphs)
         for name, metric in self.metrics.items():
-            if name == "# Merges" and fragment_graphs:
-                results[name] = metric(gt_graphs, fragment_graphs)
+            if name == "# Merges":
+                if fragment_graphs:
+                    results[name] = metric(gt_graphs, fragment_graphs)
             elif name == "OmitLengths":
-                omit_df = metric(gt_graphs)
-                results["# Splits"] = omit_df["# Splits"]
-                results["# Truncations"] = omit_df["# Truncations"]
-                omit_path = os.path.join(
-                    self.output_dir, f"{self.prefix}omit_lengths.csv"
-                )
-                pd.DataFrame(metric.records).to_csv(omit_path, index=False)
-                metric.plot_distributions(self.output_dir)
-            elif name != "# Merges":
+                self._run_omit_lengths(metric, gt_graphs, results)
+            else:
                 results.update(metric(gt_graphs))
 
-        # Derived metrics
+        # Compute derived metrics
         for name, metric in self.derived_metrics.items():
-            if name == "Merge Rate" and fragment_graphs:
-                results[name] = metric(gt_graphs, results)
-            elif name != "Merge Rate":
+            if name != "Merge Rate" or fragment_graphs:
                 results[name] = metric(gt_graphs, results)
 
-        # Save results
+        # Save CSV and summary report
         path = f"{self.output_dir}/{self.prefix}results.csv"
         results.to_csv(path, index=True)
         self.report_summary(results)
+
+    def _run_omit_lengths(self, metric, gt_graphs, results):
+        """Computes omit lengths, updates results, and saves CSV and plot."""
+        omit_df = metric(gt_graphs)
+        results["# Splits"] = omit_df["# Splits"]
+        results["# Truncations"] = omit_df["# Truncations"]
+        omit_path = os.path.join(
+            self.output_dir, f"{self.prefix}omit_lengths.csv"
+        )
+        pd.DataFrame(metric.records).to_csv(omit_path, index=False)
+        metric.plot_distributions(self.output_dir)
 
     def init_results(self, gt_graphs):
         """
@@ -257,7 +259,11 @@ class Evaluator:
                 metric_cols.extend(["# Splits", "# Truncations"])
             else:
                 metric_cols.append(key)
-        cols = ["SWC Run Length"] + metric_cols + list(self.derived_metrics.keys())
+        cols = (
+            ["SWC Run Length"]
+            + metric_cols
+            + list(self.derived_metrics.keys())
+        )
         index = sorted(list(gt_graphs.keys()))
         results = pd.DataFrame(np.nan, index=index, columns=cols)
 
@@ -275,50 +281,55 @@ class Evaluator:
         results : pandas.DataFrame
             DataFrame containing evaluation results for individual SWCs.
         """
-        # Averaged results
+        # Write weighted per-neuron averages in preferred column order
         skip = {"SWC Run Length", "SWC Name", "# Truncations"}
-        filename = f"{self.prefix}results_overview.txt"
-        path = os.path.join(self.output_dir, filename)
+        path = os.path.join(
+            self.output_dir, f"{self.prefix}results_overview.txt"
+        )
         util.update_txt(path, "\nPer-Neuron Average Results...", self.verbose)
-        preferred_order = [
+        preferred = [
             "# Splits", "# Merges", "% Split Edges", "% Merged Edges",
             "% Omit Edges", "Split Rate", "Merge Rate", "Edge Accuracy",
             "ERL", "Normalized ERL",
         ]
-        ordered_cols = [c for c in preferred_order if c in results.columns]
-        ordered_cols += [c for c in results.columns if c not in skip and c not in ordered_cols]
-        for column in ordered_cols:
+        ordered = [c for c in preferred if c in results.columns]
+        ordered += [
+            c for c in results.columns if c not in skip and c not in ordered
+        ]
+        for column in ordered:
             avg = util.compute_weighted_avg(results, column)
             util.update_txt(path, f"  {column}: {avg:.4f}", self.verbose)
 
-        # Total results
-        omit_metric = self.metrics["OmitLengths"]
+        # Write aggregate totals across all neurons
         util.update_txt(path, "\nAggregate Results...", self.verbose)
         for col in ["# Splits", "# Merges", "# Truncations"]:
             if col in results.columns:
-                util.update_txt(path, f"  {col}: {int(results[col].sum())}", self.verbose)
+                total = int(results[col].sum())
+                util.update_txt(path, f"  {col}: {total}", self.verbose)
 
-        if omit_metric.split_lengths:
-            mean = np.mean(omit_metric.split_lengths)
-            std = np.std(omit_metric.split_lengths)
-            util.update_txt(path, f"  Split Lengths: {mean:.2f} ± {std:.2f} μm", self.verbose)
-        else:
-            util.update_txt(path, f"  Split Lengths: N/A", self.verbose)
-
-        if omit_metric.truncation_lengths:
-            mean = np.mean(omit_metric.truncation_lengths)
-            std = np.std(omit_metric.truncation_lengths)
-            util.update_txt(
-                path, f"  Truncation Lengths: {mean:.2f} ± {std:.2f} μm (when truncated)", self.verbose
-            )
-        else:
-            util.update_txt(path, f"  Truncation Lengths: N/A", self.verbose)
+        # Write mean ± std omit cable lengths for splits and truncations
+        omit_metric = self.metrics["OmitLengths"]
+        length_groups = [
+            ("Split Lengths", omit_metric.split_lengths, ""),
+            (
+                "Truncation Lengths",
+                omit_metric.truncation_lengths,
+                " (when truncated)",
+            ),
+        ]
+        for label, lengths, suffix in length_groups:
+            if lengths:
+                mean, std = np.mean(lengths), np.std(lengths)
+                msg = f"  {label}: {mean:.2f} ± {std:.2f} μm{suffix}"
+            else:
+                msg = f"  {label}: N/A"
+            util.update_txt(path, msg, self.verbose)
 
     # --- Writers ---
     def save_fragments(self, gt_graphs, fragment_graphs, include_gt=True):
         """
-        Saves intersecting fragments corresponding to each ground truth graph to
-        zipped SWC files.
+        Saves intersecting fragments corresponding to each ground truth graph
+        to zipped SWC files.
 
         Parameters
         ----------
@@ -331,38 +342,15 @@ class Evaluator:
         """
         output_dir = os.path.join(self.output_dir, f"{self.prefix}fragments")
         util.mkdir(output_dir, delete=True)
-        for key, gt_graph in gt_graphs.items():
-            # Create zip writer
+        for gt_graph in gt_graphs.values():
             zip_path = os.path.join(output_dir, f"{gt_graph.name}.zip")
-            zf = ZipFile(zip_path, "a")
-
-            # Save GT (if applicable)
-            if include_gt:
-                gt_graph.to_zipped_swcs(zf)
-    
-            # Save fragments
-            for frg in get_intersecting_fragments(gt_graph, fragment_graphs):
-                frg.to_zipped_swcs(zf)
-
-    @staticmethod
-    def save_intersecting_fragments(gt_graph, fragment_graphs, zf):
-        """
-        Saves SWC files for all fragment graphs whose label intersects with
-        the given ground-truth graph.
-
-        Parameters
-        ----------
-        gt_graph : LabeledGraph
-            Graphs built from ground truth SWC files.
-        fragment_graphs : Dict[str, FragmentGraph]
-            Graphs built from skeletons obtained from a segmentation.
-        zf : zipfile.ZipFile
-            Open ZIP file handle used to write fragments.
-        """
-        intersecting_labels = gt_graph.node_labels()
-        for key, graph in fragment_graphs.items():
-            if graph.label in intersecting_labels:
-                graph.to_zipped_swcs(zf)
+            with ZipFile(zip_path, "a") as zf:
+                if include_gt:
+                    gt_graph.to_zipped_swcs(zf)
+                for frg in get_intersecting_fragments(
+                    gt_graph, fragment_graphs
+                ):
+                    frg.to_zipped_swcs(zf)
 
     def save_merge_results(self, gt_graphs, fragment_graphs):
         """
@@ -423,6 +411,7 @@ class Evaluator:
         util.mkdir(output_dir, delete=True)
 
         def _save_one(gt_graph):
+            """Saves MIPs for one GT graph and its intersecting fragments."""
             viz.save_mips([gt_graph], output_dir, gt_graph.name)
             fragments = get_intersecting_fragments(gt_graph, fragment_graphs)
             viz.save_mips(fragments, output_dir, f"{gt_graph.name}-fragments")
@@ -432,7 +421,10 @@ class Evaluator:
                 executor.submit(_save_one, gt_graph): key
                 for key, gt_graph in gt_graphs.items()
             }
-            for f in tqdm(as_completed(futures), total=len(futures), desc="Save MIPs"):
+            pbar = tqdm(
+                as_completed(futures), total=len(futures), desc="Save MIPs"
+            )
+            for f in pbar:
                 f.result()
 
     def save_skeletons_with_merge(self, gt_graphs, fragment_graphs, zf):
