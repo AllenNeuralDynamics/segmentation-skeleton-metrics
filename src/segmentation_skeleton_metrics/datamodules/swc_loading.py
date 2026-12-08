@@ -121,29 +121,22 @@ class Reader:
                 - "filename": filename of SWC file
                 - "swc_id": name of SWC file, minus the ".swc".
         """
-        # Directory containing...
+        # Local directory of ZIPs or SWC files
         if os.path.isdir(swc_pointer):
-            # Local ZIP archives with SWC files
             paths = util.list_paths(swc_pointer, extension=".zip")
             if len(paths) > 0:
-                return self.read_zips(swc_pointer, self.read_zip)
+                return self.read_zips(paths, self.read_zip)
 
-            # Local SWC files
             paths = util.read_paths(swc_pointer, extension=".swc")
             if len(paths) > 0:
                 return self.read_swcs(paths)
 
-        # Path to...
+        # Cloud prefix, single ZIP archive, or single SWC file
         if isinstance(swc_pointer, str):
-            # Cloud GCS/S3 storage
             if util.is_gcs_path(swc_pointer) or util.is_s3_path(swc_pointer):
                 return self.read_from_cloud(swc_pointer)
-
-            # Local ZIP archive with SWC files
             if swc_pointer.endswith(".zip"):
                 return self.read_zip(swc_pointer)
-
-            # Local path to single SWC file
             if swc_pointer.endswith(".swc"):
                 return self.read_swc(swc_pointer)
 
@@ -240,36 +233,21 @@ class Reader:
 
     def read_zip(self, zip_path):
         """
-        Reads SWC files from a ZIP archive.
+        Reads SWC files from a local ZIP archive.
 
-        Paramters
-        ---------
+        Parameters
+        ----------
         zip_path : str
             Path to ZIP archive.
 
         Returns
         -------
-        swc_dicts : Deque[dict]
+        Deque[dict]
             Dictionaries whose keys and values are the attribute names and
             values from an SWC file.
         """
-        with ThreadPoolExecutor() as executor:
-            # Assign threads
-            threads = set()
-            zf = ZipFile(zip_path, "r")
-            for name in [f for f in zf.namelist() if f.endswith(".swc")]:
-                if self.confirm_read(name):
-                    threads.add(
-                        executor.submit(self.read_zipped_swc, zf, name)
-                    )
-
-            # Store results
-            swc_dicts = deque()
-            for thread in as_completed(threads):
-                result = thread.result()
-                if result:
-                    swc_dicts.append(result)
-        return swc_dicts
+        with ZipFile(zip_path, "r") as zf:
+            return self._read_zipfile(zf)
 
     def read_zipped_swc(self, zipfile, path):
         """
@@ -419,9 +397,25 @@ class Reader:
         name = os.path.splitext(os.path.basename(path))[0]
         return name in self.swc_names if self.swc_names else True
 
+    def _read_zipfile(self, zf):
+        """Reads all matching SWC entries from an open ZipFile."""
+        names = [
+            f
+            for f in zf.namelist()
+            if f.endswith(".swc") and self.confirm_read(f)
+        ]
+        with ThreadPoolExecutor() as executor:
+            threads = {
+                executor.submit(self.read_zipped_swc, zf, name)
+                for name in names
+            }
+            return deque(
+                t.result() for t in as_completed(threads) if t.result()
+            )
+
     def _parse_zip_bytes(self, zip_content):
         """
-        Parse all SWC files contained in a ZIP archive.
+        Parses all matching SWC files contained in an in-memory ZIP archive.
 
         Parameters
         ----------
@@ -435,15 +429,7 @@ class Reader:
             values from an SWC file.
         """
         with ZipFile(BytesIO(zip_content), "r") as zf:
-            names = [f for f in zf.namelist() if f.endswith(".swc")]
-            with ThreadPoolExecutor() as executor:
-                threads = {
-                    executor.submit(self.read_zipped_swc, zf, name)
-                    for name in names
-                }
-                return deque(
-                    t.result() for t in as_completed(threads) if t.result()
-                )
+            return self._read_zipfile(zf)
 
     # -- Process Text ---
     def manual_progress_bar(self, total):
