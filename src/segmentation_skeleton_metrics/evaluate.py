@@ -24,6 +24,7 @@ from segmentation_skeleton_metrics.skeleton_metrics import (
     OmitEdgePercentMetric,
     SplitEdgePercentMetric,
     OmitLengthsMetric,
+    SelfMergeCountMetric,
     SplitRateMetric,
     EdgeAccuracyMetric,
     ERLMetric,
@@ -137,6 +138,7 @@ class Evaluator:
         Core evaluation metrics mapping metric names to metric objects:
         - "OmitLengths": OmitLengthsMetric
         - "# Merges": MergeCountMetric
+        - "# Self Merges": SelfMergeCountMetric
         - "% Split Edges": SplitEdgePercentMetric
         - "% Omit Edges": OmitEdgePercentMetric
         - "% Merged Edges": MergedEdgePercentMetric
@@ -172,6 +174,7 @@ class Evaluator:
         self.metrics = {
             "OmitLengths": OmitLengthsMetric(verbose=verbose),
             "# Merges": MergeCountMetric(verbose=verbose),
+            "# Self Merges": SelfMergeCountMetric(verbose=verbose),
             "% Split Edges": SplitEdgePercentMetric(verbose=verbose),
             "% Omit Edges": OmitEdgePercentMetric(verbose=verbose),
             "% Merged Edges": MergedEdgePercentMetric(verbose=verbose),
@@ -198,17 +201,18 @@ class Evaluator:
             Graphs to be evaluated.
         fragment_graphs : Dict[str, FragmentsGraph], optional
             Graphs built from skeletons obtained from a segmentation. This
-            parameter is required to compute the metric "# Merges". Default
-            is None.
+            parameter is required to compute "# Merges" and "# Self Merges".
+            Default is None.
         """
         # Printout step
         if self.verbose:
             print("\n(3) Compute Metrics")
 
         # Compute core metrics
+        merge_metrics = {"# Merges", "# Self Merges"}
         results = self.init_results(gt_graphs)
         for name, metric in self.metrics.items():
-            if name == "# Merges":
+            if name in merge_metrics:
                 if fragment_graphs:
                     results[name] = metric(gt_graphs, fragment_graphs)
             elif name == "OmitLengths":
@@ -302,7 +306,7 @@ class Evaluator:
 
         # Write aggregate totals across all neurons
         util.update_txt(path, "\nAggregate Results...", self.verbose)
-        for col in ["# Splits", "# Merges", "# Truncations"]:
+        for col in ["# Splits", "# Merges", "# Self Merges", "# Truncations"]:
             if col in results.columns:
                 total = int(results[col].sum())
                 util.update_txt(path, f"  {col}: {total}", self.verbose)
@@ -380,6 +384,14 @@ class Evaluator:
             filename = f"{self.prefix}merge_sites.csv"
             path = os.path.join(self.output_dir, filename)
             self.metrics["# Merges"].merge_sites.to_csv(path, index=True)
+
+        # Save self-merge CSV report
+        self_merge_sites = self.metrics["# Self Merges"].merge_sites
+        if len(self_merge_sites) > 0:
+            path = os.path.join(
+                self.output_dir, f"{self.prefix}self_merge_sites.csv"
+            )
+            self_merge_sites.to_csv(path, index=True)
 
     def save_merge_sites(self, zf):
         """
